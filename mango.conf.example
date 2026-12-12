@@ -1,0 +1,16 @@
+# Lines present needs in ~/.config/mango/config.conf
+
+# 1. Put this line ABOVE your first bind. Without it your shortcuts stop
+#    working while present runs.
+keymode=common
+
+# ... your binds ...
+
+# 2. Put these at the end of the file. Change HDMI-A-1 if your second screen
+#    has another name (and set PRESENT_TO to the same name).
+windowrule=monitor:HDMI-A-1,isfullscreen:1,isopensilent:1,isglobal:1,isoverlay:1,nofocus:1,unfocused_opacity:1.0,appid:^(at\.yrlf\.wl_mirror|wsmirror)$
+
+# Ctrl+M exists only while present runs
+keymode=present
+bind=CTRL,m,spawn,~/.local/bin/present --toggle-pointer
+keymode=common

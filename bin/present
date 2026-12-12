@@ -1,0 +1,104 @@
+#!/bin/sh
+# present                    mirror the whole laptop screen onto the second screen
+# present --window N         the second screen shows only workspace N, live, while
+#                            you do anything else (0 is Super+0, workspace 10)
+# present --toggle-pointer   show or hide the mouse pointer there (bound to Ctrl+M)
+# Close the terminal window, or press Ctrl+C, to stop.
+# Needs the lines from mango.conf.example in the mango config.
+
+FROM=${PRESENT_FROM:-eDP-1}       # the screen you work on
+TO=${PRESENT_TO:-HDMI-A-1}        # the screen the audience sees
+TERM_APP=${PRESENT_TERMINAL:-${TERMINAL:-alacritty}}
+
+n=
+case "$*" in
+    ""|--) ;;
+    --toggle-pointer) pkill -USR1 -x wsmirror; exit ;;
+    "--window "[0-9]|"--window 10") n=$2; [ "$n" = 0 ] && n=10 ;;
+    *) echo "usage: present [--window 0-9 | --toggle-pointer]" >&2; exit 2 ;;
+esac
+
+pgrep -x 'wl-mirror|wsmirror' >/dev/null && { echo "Already presenting. Close that window first." >&2; exit 1; }
+
+mons=$(mmsg get all-monitors)
+pos=$(echo "$mons" | jq -r --arg to "$TO" '.monitors[] | select(.name == $to) | "\(.x),\(.y)"')
+[ -n "$pos" ] || { echo "$TO is not connected." >&2; exit 1; }
+
+# Open a window of our own on the laptop when this terminal cannot do the job:
+# it is on the second screen (about to be covered), or in tmux/zellij (closing only detaches).
+active=$(echo "$mons" | jq -r '.monitors[] | select(.active).name')
+if [ -z "$PRESENT_OWN" ] && { [ "$active" != "$FROM" ] || [ -n "$TMUX$ZELLIJ" ]; }
+then
+    mmsg dispatch "focusmon,$FROM" >/dev/null
+    PRESENT_OWN=1 setsid -f env -u TMUX -u ZELLIJ "$TERM_APP" -e "$0" "$@" >/dev/null 2>&1
+    echo "Presenting from a new window on $FROM. Close that window to stop."
+    exit 0
+fi
+
+# runs on close, Ctrl+C or exit: put the screens back and stop everything started here
+cleanup() {
+    trap '' EXIT HUP INT TERM
+    mmsg dispatch setkeymode,default >/dev/null    # takes Ctrl+M away again
+    wlr-randr --output "$FROM" --scale "$escale" --output "$TO" --pos "$pos"
+    kill 0
+    exit 0
+}
+read -r ow oh escale hw <<END
+$(echo "$mons" | jq -r --arg from "$FROM" --arg to "$TO" '.monitors | (.[] | select(.name == $from) | "\(.width) \(.height) \(.scale)") + " " + (.[] | select(.name == $to) | "\(.width)")')
+END
+trap cleanup EXIT HUP INT TERM
+mmsg dispatch setkeymode,present >/dev/null        # brings Ctrl+M
+
+# Move the second screen out of the mouse's reach, so nothing gets clicked or opened on it.
+wlr-randr --output "$TO" --pos 10000,0
+echo "Presenting. Close this window or press Ctrl+C to stop."
+
+# the windows of workspace n, as wsmirror wants them, five times a second
+feed() {
+    # this terminal (our own parent processes) is left out of the picture
+    me=$(p=$$; while [ "$p" -gt 1 ]; do echo "$p"; p=$(ps -o ppid= -p "$p" | tr -d ' '); done | jq -sc .)
+    while mmsg get all-clients; do sleep 0.2; done |
+        jq --unbuffered -r --arg from "$FROM" --argjson n "$n" --argjson mx "$mx" --argjson my "$my" --argjson me "$me" \
+            --argjson mw "$mw" --argjson mh "$mh" --argjson ow "$ow" --argjson oh "$oh" '
+            [.clients[] | select(.monitor == $from and (.tags | index($n)) and (.is_minimized | not)
+                and .appid != "wsmirror" and (.pid as $p | $me | index($p) | not))]
+            | sort_by((if .is_fullscreen or .is_overlay then 2
+                       elif .is_floating or .is_maximized then 1 else 0 end), .is_focused)
+            | . as $w
+            # a workspace not visited since the scale changed is still laid out for the old size
+            | [$w[] | select(.is_floating | not)] as $t
+            | (if ($t | length) > 0 and all($t[]; .x - $mx + .width <= $ow and .y - $my + .height <= $oh)
+               then "screen \($ow) \($oh)" else "screen \($mw) \($mh)" end),
+              "shown \(if any($w[]; .is_visible) then 1 else 0 end)",
+              ($w[] | "win \(.foreign_toplevel_id) \(.x - $mx) \(.y - $my) \(.width) \(.height)"), "end"'
+}
+
+# in the background with wait, so closing the window is noticed at once
+if [ -z "$n" ]
+then
+    # wl-mirror cannot capture the pointer, so wsmirror draws it on top (Ctrl+M)
+    read -r mx my mw mh <<END
+$(echo "$mons" | jq -r --arg from "$FROM" '.monitors[] | select(.name == $from) | "\(.x) \(.y) \(.width) \(.height)"')
+END
+    wl-mirror "$FROM" &
+    main=$!
+    # made after the mirror window exists, so that it sits on top of it
+    ( for i in 1 2 3 4 5 6 7 8 9 10
+      do
+          mmsg get all-clients | jq -e 'any(.clients[]; .appid == "at.yrlf.wl_mirror")' >/dev/null && break
+          sleep 0.2
+      done
+      exec wsmirror --pointer "$TO" "$mw" "$mh" "$mx" "$my" "$FROM" </dev/null ) &
+else
+    # Windows are captured at this screen's point size. Make that the same as the
+    # second screen (scale 1.5 for 2880x1620 to 1920x1080) so the picture is not stretched. Undone by cleanup.
+    wlr-randr --output "$FROM" --scale "$(awk "BEGIN { print $escale * $ow / $hw }")"
+    sleep 0.5
+    mons=$(mmsg get all-monitors)
+    read -r mx my mw mh <<END
+$(echo "$mons" | jq -r --arg from "$FROM" '.monitors[] | select(.name == $from) | "\(.x) \(.y) \(.width) \(.height)"')
+END
+    feed | wsmirror "$mw" "$mh" "$mx" "$my" "$FROM" &
+    main=$!
+fi
+wait "$main"
